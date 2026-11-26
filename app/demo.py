@@ -1,8 +1,11 @@
-"""可直接在 /docs 里 “Try it out → Execute” 的两个验收演示。
+"""可直接在 /docs 里 “Try it out → Execute” 的验收演示。
 
 * ``late-report``：构造固定数字的迟报撤单场景并回放全过程；
 * ``race``：真实多线程并发“补报（可能撤单）vs 凭单开灯”，
-  每轮都用全新展品/单据，并校验不变量；另附两个确定性先后顺序样本。
+  每轮都用全新展品/单据，并校验不变量；另附两个确定性先后顺序样本；
+* ``maintenance``：维护窗口全流程确定性剧本（开启→拒签/拒开灯→续报→结束恢复）；
+* ``maintenance-race``：真实多线程三方并发“维护开启 vs 凭单开灯 vs 签单”，
+  每轮校验不变量；另附三个确定性先后顺序样本。
 
 这些接口会写入名称带 ``DEMO-`` 前缀的演示数据，不影响手工创建的数据。
 """
@@ -266,5 +269,370 @@ def demo_race(rounds: int = Query(20, ge=1, le=200, description="并发轮数，
         ),
         "sample_light_first_round": sample_light,
         "sample_report_first_round": sample_report,
+        "rounds_detail": results,
+    }
+
+
+# --------------------------------------------------------------------------- #
+# 演示③：维护窗口全流程（确定性剧本）
+# --------------------------------------------------------------------------- #
+@router.api_route(
+    "/maintenance",
+    methods=["GET", "POST"],
+    summary="演示③：维护窗口全流程（开启→拒签/拒开灯→已开灯单续报→结束恢复）",
+)
+def demo_maintenance() -> dict[str, Any]:
+    """剧本：上限 100；A=20、B=30、C=50 全部签出，C 开灯并按计划补报 m1=10。
+
+    馆员开启维护（记录窗口编号与原因）：同一事务撤销全部未开灯单 B、A（释放 50），
+    已开灯的 C 保留实耗。维护期间签单 409、开灯 409，C 继续补报 m2=15 成功；
+    结束维护后恢复签单。
+    """
+    setup = _setup_classic()
+    exhibit_id = setup["exhibit"]["id"]
+    a_id, b_id, c_id = setup["A"]["id"], setup["B"]["id"], setup["C"]["id"]
+
+    # C 按计划照度在册补报 m1=10（不超额，账面仍 100：实耗10 + 预留90）
+    ledger.submit_report(c_id, [(1, 10.0)])
+
+    # 开启维护：同一事务撤销全部未开灯单（B、A），释放 50；C 保留
+    opened = ledger.open_maintenance(
+        exhibit_id,
+        "更换展柜灯管，暂停新签单与开灯",
+        window_no=f"MW-DEMO-{secrets.token_hex(3).upper()}",
+        opened_by="curator-demo",
+    )
+    window_no = opened["window"]["window_no"]
+
+    # 维护期间：签单 / 开灯被拒；已开灯的 C 可继续补报
+    try:
+        ledger.create_order(exhibit_id, 10, 1)
+        sign_rejected: Any = {"unexpected": "维护中签单竟然成功"}
+        sign_ok = False
+    except LedgerError as exc:
+        sign_rejected = exc.to_detail()
+        sign_ok = exc.code == "EXHIBIT_UNDER_MAINTENANCE"
+
+    try:
+        ledger.light_order(b_id, setup["B"]["voucher_code"])
+        light_rejected: Any = {"unexpected": "维护中开灯竟然成功"}
+        light_ok = False
+    except LedgerError as exc:
+        light_rejected = exc.to_detail()
+        light_ok = exc.code == "ORDER_REVOKED"
+
+    continued = ledger.submit_report(c_id, [(2, 15.0)])
+    ledger_during = ledger.get_ledger(exhibit_id)
+
+    # 结束维护 → 恢复签单
+    closed = ledger.close_maintenance(exhibit_id, closed_by="curator-demo")
+    new_order = ledger.create_order(exhibit_id, 10, 1, note="维护结束后新签 D")
+    final_ledger = ledger.get_ledger(exhibit_id)
+
+    affected_ids = [o["order_id"] for o in opened["affected_orders"]]
+    checks = [
+        _check("维护开启撤销全部未开灯单 [B, A]（最近签发优先）",
+               affected_ids == [b_id, a_id], f"affected={affected_ids}"),
+        _check("释放预留 50 lux·min，窗口编号与原因已记录",
+               opened["window"]["released_lux_min"] == 50.0
+               and opened["window"]["window_no"] == window_no
+               and "灯管" in opened["window"]["reason"],
+               f"released={opened['window']['released_lux_min']}, no={window_no}"),
+        _check("已开灯的 C 保留（lit，实耗 10 继续记账）",
+               len(opened["kept_lit_orders"]) == 1
+               and opened["kept_lit_orders"][0]["order_id"] == c_id
+               and opened["kept_lit_orders"][0]["actual_consumption_lux_min"] == 10.0,
+               f"kept_lit={opened['kept_lit_orders']}"),
+        _check("维护中签单被拒 EXHIBIT_UNDER_MAINTENANCE", sign_ok, f"resp={sign_rejected}"),
+        _check("维护中开灯被拒 ORDER_REVOKED（响应携带窗口编号）",
+               light_ok and isinstance(light_rejected, dict)
+               and light_rejected.get("details", {}).get("revoked_by_window_no") == window_no,
+               f"resp={light_rejected}"),
+        _check("维护中 C 继续补报 m2=15 成功，实耗 25",
+               continued["order"]["actual_consumption_lux_min"] == 25.0,
+               f"actual={continued['order']['actual_consumption_lux_min']}"),
+        _check("台账显示维护中 + 当前窗口编号",
+               ledger_during["maintenance_active"] is True
+               and ledger_during["current_maintenance_window"]["window_no"] == window_no,
+               f"active={ledger_during['maintenance_active']}, "
+               f"window={ledger_during['current_maintenance_window']}"),
+        _check("结束维护后窗口 closed 且恢复签单",
+               closed["window"]["status"] == "closed" and new_order["status"] == "signed",
+               f"window={closed['window']['status']}, new_order={new_order['status']}"),
+        _check("最终台账：实耗 25 + 预留 40（C 余 3 分钟 30 + D 10）= 65",
+               final_ledger["actual_consumption_lux_min"] == 25.0
+               and final_ledger["total_occupied_lux_min"] == 65.0,
+               f"actual={final_ledger['actual_consumption_lux_min']}, "
+               f"occupied={final_ledger['total_occupied_lux_min']}"),
+    ]
+    return {
+        "scenario": "maintenance-window-lifecycle",
+        "setup": {
+            "exhibit": setup["exhibit"],
+            "orders_before": {
+                "A_id": a_id, "B_id": b_id, "C_id": c_id,
+                "layout": "A=10lux*2min=20; B=10*3=30; C=10*5=50（已开灯，已报 m1=10）; 合计=100",
+            },
+        },
+        "maintenance_opened": opened,
+        "during_maintenance": {
+            "sign_rejected_response": sign_rejected,
+            "light_rejected_response": light_rejected,
+            "continued_report_batch": continued["report_batch_id"],
+            "ledger": ledger_during,
+        },
+        "maintenance_closed": closed,
+        "new_order_after_close": {"id": new_order["id"], "status": new_order["status"]},
+        "final_ledger": final_ledger,
+        "checks": checks,
+        "all_checks_passed": all(c["ok"] for c in checks),
+    }
+
+
+# --------------------------------------------------------------------------- #
+# 演示④：维护开启 vs 凭单开灯 vs 签单 三方真实并发
+# --------------------------------------------------------------------------- #
+def _one_maintenance_race_round(round_index: int) -> dict[str, Any]:
+    """一轮三方竞态：Barrier 同时释放 维护开启 / B 开灯 / 签新单 D。
+
+    布局：上限 120；A=20、B=30、C=50（C 已开灯），D=10×1 竞争签单。
+    三个写事务在 SQLite 写锁上串行，先提交者决定结果。
+    """
+    s = _setup_classic(limit=120.0)
+    exhibit_id = s["exhibit"]["id"]
+    a_id, b_id, c_id = s["A"]["id"], s["B"]["id"], s["C"]["id"]
+    b_voucher = s["B"]["voucher_code"]
+
+    barrier = threading.Barrier(3)
+    outcome: dict[str, Any] = {}
+
+    def maintenance_worker() -> None:
+        barrier.wait()
+        try:
+            outcome["maintenance"] = ("ok", ledger.open_maintenance(
+                exhibit_id, "竞态演示：紧急维护", opened_by="curator-race"))
+        except LedgerError as exc:  # pragma: no cover - 正常不会失败
+            outcome["maintenance"] = ("error", exc.to_detail())
+        except Exception as exc:  # pragma: no cover
+            outcome["maintenance"] = ("exception", repr(exc))
+
+    def light_worker() -> None:
+        barrier.wait()
+        try:
+            outcome["light"] = ("ok", ledger.light_order(b_id, b_voucher))
+        except LedgerError as exc:
+            outcome["light"] = ("error", exc.to_detail())
+        except Exception as exc:  # pragma: no cover
+            outcome["light"] = ("exception", repr(exc))
+
+    def sign_worker() -> None:
+        barrier.wait()
+        try:
+            outcome["sign"] = ("ok", ledger.create_order(
+                exhibit_id, 10, 1, note="竞态签单 D"))
+        except LedgerError as exc:
+            outcome["sign"] = ("error", exc.to_detail())
+        except Exception as exc:  # pragma: no cover
+            outcome["sign"] = ("exception", repr(exc))
+
+    threads = [
+        threading.Thread(target=maintenance_worker, name=f"mnt-{round_index}"),
+        threading.Thread(target=light_worker, name=f"light-{round_index}"),
+        threading.Thread(target=sign_worker, name=f"sign-{round_index}"),
+    ]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=30)
+    alive = [t.name for t in threads if t.is_alive()]
+
+    m_kind, m_body = outcome.get("maintenance", ("missing", None))
+    l_kind, l_body = outcome.get("light", ("missing", None))
+    s_kind, s_body = outcome.get("sign", ("missing", None))
+
+    affected_ids = [o["order_id"] for o in m_body["affected_orders"]] if m_kind == "ok" else []
+    final_ledger = ledger.get_ledger(exhibit_id)
+    status_by_id = {o["id"]: o["status"] for o in final_ledger["orders"]}
+    d_id = s_body["id"] if s_kind == "ok" else None
+
+    violations: list[str] = []
+    if alive:
+        violations.append(f"线程未在 30s 内结束: {alive}")
+    if m_kind != "ok":
+        violations.append(f"维护开启应当成功，实际 {m_kind}: {m_body}")
+
+    # 开灯 vs 维护：L 200 ⇔ B lit 且不被撤；L 409 ⇔ B revoked 且在撤销列表
+    if l_kind == "ok":
+        if status_by_id.get(b_id) != "lit":
+            violations.append(f"开灯成功但 B 最终={status_by_id.get(b_id)}")
+        if b_id in affected_ids:
+            violations.append("开灯成功的 B 仍被维护撤销")
+    else:
+        code = l_body.get("code") if isinstance(l_body, dict) else None
+        if code != "ORDER_REVOKED":
+            violations.append(f"开灯失败应为 ORDER_REVOKED，实际 {l_kind}: {l_body}")
+        if status_by_id.get(b_id) != "revoked":
+            violations.append(f"开灯被拒后 B 应为 revoked，实际 {status_by_id.get(b_id)}")
+        if b_id not in affected_ids:
+            violations.append("开灯被拒但 B 不在维护撤销列表")
+
+    # 签单 vs 维护：S 201 ⇔ D 签出后被维护同事务撤销；S 409 ⇔ 维护先生效
+    if s_kind == "ok":
+        if status_by_id.get(d_id) != "revoked":
+            violations.append(f"签单成功但 D 最终={status_by_id.get(d_id)}（应被维护撤销）")
+        if d_id not in affected_ids:
+            violations.append("签出的 D 不在维护撤销列表")
+    else:
+        code = s_body.get("code") if isinstance(s_body, dict) else None
+        if code != "EXHIBIT_UNDER_MAINTENANCE":
+            violations.append(f"签单失败应为 EXHIBIT_UNDER_MAINTENANCE，实际 {s_kind}: {s_body}")
+
+    # 结构性不变量
+    if a_id not in affected_ids:
+        violations.append("A 未参与竞争，必须被维护撤销")
+    if c_id in affected_ids or status_by_id.get(c_id) != "lit":
+        violations.append("已开灯的 C 必须保留 lit 且不被撤销")
+    if m_kind == "ok" and m_body["window"]["revoked_count"] != len(affected_ids):
+        violations.append("窗口 revoked_count 与受影响单据数不一致")
+    signed_left = [o["id"] for o in final_ledger["orders"] if o["status"] == "signed"]
+    if signed_left:
+        violations.append(f"维护生效后不应存在 signed 单: {signed_left}")
+
+    return {
+        "round": round_index,
+        "light_result": "200" if l_kind == "ok" else (
+            l_body.get("code") if isinstance(l_body, dict) else l_kind),
+        "sign_result": "201" if s_kind == "ok" else (
+            s_body.get("code") if isinstance(s_body, dict) else s_kind),
+        "affected_order_ids": affected_ids,
+        "B_final_status": status_by_id.get(b_id),
+        "D_final_status": status_by_id.get(d_id) if d_id else "not_created",
+        "violations": violations,
+        "ok": not violations,
+    }
+
+
+def _maintenance_deterministic_sequences() -> dict[str, Any]:
+    # ① 维护先提交：开灯 409 ORDER_REVOKED，签单 409 EXHIBIT_UNDER_MAINTENANCE
+    s1 = _setup_classic(limit=120.0)
+    eid1 = s1["exhibit"]["id"]
+    m1 = ledger.open_maintenance(eid1, "确定性样本①：维护先提交")
+    try:
+        ledger.light_order(s1["B"]["id"], s1["B"]["voucher_code"])
+        l1: Any = {"unexpected": "开灯竟然成功"}
+        l1_ok = False
+    except LedgerError as exc:
+        l1 = exc.to_detail()
+        l1_ok = exc.code == "ORDER_REVOKED"
+    try:
+        ledger.create_order(eid1, 10, 1)
+        g1: Any = {"unexpected": "签单竟然成功"}
+        g1_ok = False
+    except LedgerError as exc:
+        g1 = exc.to_detail()
+        g1_ok = exc.code == "EXHIBIT_UNDER_MAINTENANCE"
+    seq1 = {
+        "ordering": "维护先提交 → 开灯 / 签单在后",
+        "affected_order_ids": [o["order_id"] for o in m1["affected_orders"]],
+        "light_response": l1,
+        "sign_response": g1,
+        "check_passed": (
+            l1_ok and g1_ok
+            and [o["order_id"] for o in m1["affected_orders"]] == [s1["B"]["id"], s1["A"]["id"]]
+        ),
+    }
+
+    # ② 开灯先提交：B 保留 lit，维护只撤 A；随后签单被拒
+    s2 = _setup_classic(limit=120.0)
+    eid2 = s2["exhibit"]["id"]
+    lit2 = ledger.light_order(s2["B"]["id"], s2["B"]["voucher_code"])
+    m2 = ledger.open_maintenance(eid2, "确定性样本②：开灯先提交")
+    try:
+        ledger.create_order(eid2, 10, 1)
+        g2_ok = False
+    except LedgerError as exc:
+        g2_ok = exc.code == "EXHIBIT_UNDER_MAINTENANCE"
+    seq2 = {
+        "ordering": "开灯先提交 → 维护在后 → 签单最后被拒",
+        "light_status": lit2["status"],
+        "affected_order_ids": [o["order_id"] for o in m2["affected_orders"]],
+        "kept_lit_order_ids": [o["order_id"] for o in m2["kept_lit_orders"]],
+        "sign_rejected_with_maintenance": g2_ok,
+        "check_passed": (
+            lit2["status"] == "lit"
+            and [o["order_id"] for o in m2["affected_orders"]] == [s2["A"]["id"]]
+            and s2["B"]["id"] in [o["order_id"] for o in m2["kept_lit_orders"]]
+            and g2_ok
+        ),
+    }
+
+    # ③ 签单先提交：D 签出，随后维护把 D 一并撤销（先提交维护的一方决定结果）
+    s3 = _setup_classic(limit=120.0)
+    eid3 = s3["exhibit"]["id"]
+    d3 = ledger.create_order(eid3, 10, 1, note="确定性样本③：签单先提交")
+    m3 = ledger.open_maintenance(eid3, "确定性样本③：维护随后提交")
+    d3_final = ledger.get_order(d3["id"])
+    seq3 = {
+        "ordering": "签单先提交 → 维护在后（新签的 D 被维护同一事务撤销）",
+        "signed_order_id": d3["id"],
+        "affected_order_ids": [o["order_id"] for o in m3["affected_orders"]],
+        "D_final_status": d3_final["status"],
+        "D_revoked_by_window_no": d3_final["revoked_by_window_no"],
+        "check_passed": (
+            d3_final["status"] == "revoked"
+            and d3["id"] in [o["order_id"] for o in m3["affected_orders"]]
+            and d3_final["revoked_by_window_no"] == m3["window"]["window_no"]
+        ),
+    }
+    return {"maintenance_first": seq1, "light_first": seq2, "sign_first": seq3}
+
+
+@router.api_route(
+    "/maintenance-race",
+    methods=["GET", "POST"],
+    summary="演示④：维护开启 vs 凭单开灯 vs 签单 三方真实并发（多轮，校验不变量）",
+)
+def demo_maintenance_race(
+    rounds: int = Query(20, ge=1, le=200, description="并发轮数，每轮使用全新数据"),
+) -> dict[str, Any]:
+    """每轮用 Barrier 同时释放三个线程：
+
+    * 线程 M：为展品开启维护窗口（同事务撤销全部未开灯单）；
+    * 线程 L：拿未开灯单 B 的凭证请求开灯；
+    * 线程 S：尝试签一张新单 D。
+
+    不变量（三个写事务在 SQLite 写锁上全局串行，先提交者决定结果）：
+
+    1. 开灯 200 ⇔ B 最终 lit 且不在撤销列表；开灯 409 ⇔ B revoked 且在撤销列表；
+    2. 签单 201 ⇔ D 签出后被维护事务一并撤销（最终 revoked）；
+       签单 409 ``EXHIBIT_UNDER_MAINTENANCE`` ⇔ 维护先生效，D 不存在；
+    3. 已开灯的 C 永远保留 lit；维护生效后不存在 signed 单。
+    """
+    deterministic = _maintenance_deterministic_sequences()
+
+    results: list[dict[str, Any]] = []
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        for i in range(1, rounds + 1):
+            results.append(pool.submit(_one_maintenance_race_round, i).result())
+
+    light_ok_rounds = sum(1 for r in results if r["light_result"] == "200")
+    sign_ok_rounds = sum(1 for r in results if r["sign_result"] == "201")
+    violations = [v for r in results for v in r["violations"]]
+
+    return {
+        "scenario": "maintenance-open-vs-light-vs-sign-race",
+        "rounds": rounds,
+        "light_committed_first_rounds": light_ok_rounds,
+        "maintenance_blocked_light_rounds": rounds - light_ok_rounds,
+        "sign_committed_first_rounds": sign_ok_rounds,
+        "maintenance_blocked_sign_rounds": rounds - sign_ok_rounds,
+        "invariant_violation_count": len(violations),
+        "invariant_violations": violations[:20],
+        "all_concurrent_rounds_ok": all(r["ok"] for r in results),
+        "deterministic_orderings": deterministic,
+        "all_deterministic_checks_passed": all(
+            s["check_passed"] for s in deterministic.values()
+        ),
+        "sample_round": results[0] if results else None,
         "rounds_detail": results,
     }

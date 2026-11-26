@@ -1,7 +1,7 @@
 services:
   lighting-ledger:
     build: .
-    image: museum-lighting-ledger:1.0.0
+    image: museum-lighting-ledger:1.1.0
     container_name: museum-lighting-ledger
     ports:
       - "8000:8000"

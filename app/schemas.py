@@ -81,3 +81,33 @@ class ReportCreate(BaseModel):
             ]
         }
     }
+
+
+class MaintenanceOpen(BaseModel):
+    reason: str = Field(..., min_length=1, max_length=200, description="维护原因（必填）",
+                        examples=["更换展柜灯管，暂停新签单与开灯"])
+    window_no: str | None = Field(
+        None, max_length=40, description="维护窗口编号（可选，缺省自动生成 MW-日期-随机）",
+        examples=["MW-2026-001"],
+    )
+    opened_by: str | None = Field(None, max_length=40, description="经办馆员（可选）",
+                                  examples=["curator-wang"])
+
+    model_config = {
+        "json_schema_extra": {
+            "examples": [
+                {
+                    "reason": "更换展柜灯管，暂停新签单与开灯",
+                    "window_no": "MW-2026-001",
+                    "opened_by": "curator-wang",
+                }
+            ]
+        }
+    }
+
+
+class MaintenanceClose(BaseModel):
+    closed_by: str | None = Field(None, max_length=40, description="经办馆员（可选）",
+                                  examples=["curator-wang"])
+
+    model_config = {"json_schema_extra": {"examples": [{"closed_by": "curator-wang"}]}}
