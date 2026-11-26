@@ -1,0 +1,16 @@
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+
+# 本地 SQLite 账库与运行产物
+data/
+*.db
+*.db-wal
+*.db-shm
+
+# 临时/系统文件
+.DS_Store
+/tmp/

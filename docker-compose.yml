@@ -1,0 +1,17 @@
+services:
+  lighting-ledger:
+    build: .
+    image: museum-lighting-ledger:1.0.0
+    container_name: museum-lighting-ledger
+    ports:
+      - "8000:8000"
+    environment:
+      # 容器内 SQLite 文件落在命名卷，重启不丢账
+      LEDGER_DB: /data/ledger.db
+      LEDGER_BUSY_TIMEOUT_MS: "30000"
+    volumes:
+      - ledger-data:/data
+    restart: unless-stopped
+
+volumes:
+  ledger-data:
